@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "unityMCP": {
+      "type": "stdio",
+      "command": "/Users/emilio/.local/bin/uvx",
+      "args": ["--python", "3.12", "--from", "mcpforunityserver==10.3.0", "mcp-for-unity", "--transport", "stdio"],
+      "env": { "DISABLE_TELEMETRY": "true" }
+    }
+  }
+}
