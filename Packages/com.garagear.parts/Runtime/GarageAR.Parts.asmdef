@@ -1,0 +1,5 @@
+{
+  "name": "GarageAR.Parts",
+  "references": ["Unity.InferenceEngine", "Unity.InputSystem", "UnityEngine.UI"],
+  "autoReferenced": true
+}

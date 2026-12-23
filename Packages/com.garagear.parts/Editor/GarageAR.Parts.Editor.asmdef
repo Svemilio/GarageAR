@@ -1,0 +1,5 @@
+{
+  "name": "GarageAR.Parts.Editor",
+  "references": ["GarageAR.Parts", "Unity.InferenceEngine"],
+  "includePlatforms": ["Editor"]
+}

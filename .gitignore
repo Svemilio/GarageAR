@@ -1,0 +1,40 @@
+# Unity: cartelle generate
+/[Ll]ibrary/
+/[Tt]emp/
+/[Oo]bj/
+/[Ll]ogs/
+/[Uu]ser[Ss]ettings/
+/[Mm]emoryCaptures/
+/[Rr]ecordings/
+
+# Build
+/[Bb]uild*/
+*.ipa
+*.apk
+*.aab
+*.app
+*_BackUpThisFolder_ButDontShipItWithYourGame/
+*_BurstDebugInformation_DoNotShip/
+
+# Progetti IDE generati da Unity
+.vs/
+.idea/
+*.csproj
+*.sln
+*.slnx
+*.user
+*.pidb
+*.booproj
+
+# macOS / disco exFAT
+._*
+.DS_Store
+.Spotlight-V100
+.Trashes
+
+# Chiavi e certificati
+*.keystore
+*.jks
+*.p8
+*.p12
+*.mobileprovision

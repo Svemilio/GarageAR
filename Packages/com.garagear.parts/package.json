@@ -1,0 +1,12 @@
+{
+  "name": "com.garagear.parts",
+  "version": "0.2.0",
+  "displayName": "Garage AR - Parti auto",
+  "description": "Riconosce dal vivo le parti dell'auto e le evidenzia con un velo a mesh.",
+  "unity": "6000.3",
+  "dependencies": {
+    "com.unity.ai.inference": "2.6.1",
+    "com.unity.inputsystem": "1.14.0",
+    "com.unity.ugui": "2.0.0"
+  }
+}
