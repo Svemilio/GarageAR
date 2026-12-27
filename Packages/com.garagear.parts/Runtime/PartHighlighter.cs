@@ -1,16 +1,18 @@
 using System;
 using System.Collections;
+using System.Collections.Generic;
 using Unity.InferenceEngine;
 using UnityEngine;
 using UnityEngine.Experimental.Rendering;
-using UnityEngine.InputSystem;
-using UnityEngine.UI;
+using UnityEngine.XR.ARFoundation;
 
 namespace GarageAR
 {
     /// <summary>
-    /// Live prototype: camera -> part segmentation on device -> mesh overlay on the part under the reticle.
-    /// Tap a part to pin it, tap again to release it.
+    /// Live prototype: camera -> part segmentation on device -> highlight on the part under the reticle.
+    /// A tap on the highlighted part stops the recognition, extracts its mesh once, then lets it go on.
+    /// On iPhone the camera is ARKit's and meshes stay in world space. Elsewhere (editor, no ARKit) it is the
+    /// webcam or a test image, with a still camera, to try the flow without a phone.
     /// </summary>
     public sealed class PartHighlighter : MonoBehaviour
     {
@@ -32,8 +34,11 @@ namespace GarageAR
         [Range(2f, 14f)] public float meshDensity = 8f;
         public bool showStats = true;
 
-        // Network input, both multiples of 32. Output is a quarter of this.
-        const int LongSide = 416, ShortSide = 256;
+        // Long side of the network input. The short side follows the frame, both multiples of 32.
+        // Output is a quarter of this.
+        const int LongSide = 480, Multiple = 32;
+        const int ArFrame = 960;           // long side of the copy of the ARKit frame
+        const float MinLock = 0.45f;       // seconds: long enough to see what happened
 
         WebCamTexture _cam;
         RenderTexture _live, _pending, _ready, _input;
@@ -42,19 +47,25 @@ namespace GarageAR
         PartAnalyzer _parts;
         Texture2D[] _prob;
         Texture2D _focus;
-        Material _overlay, _upright;
-        RawImage _screen;
-        RectTransform _canvas, _tag, _leader;
-        CanvasGroup _tagGroup;
-        Text _tagText, _stats;
-        Image _reticle;
+        Material _overlay, _upright, _frame;
+        PartHud _hud;
+        ArRig _rig;                        // null without AR
+        Camera _camera;
+        CameraView _pendingView, _readyView;
+        readonly PartExtractor _extractor = new PartExtractor();
+        readonly List<PartMesh> _meshes = new List<PartMesh>();
+        PartMesh _selected;
+        AppMode _mode = AppMode.Scan;
         bool _busy, _hasMask, _stopped;
+        bool _extracting;                  // the semaphore: while true nothing touches _parts
         float _lastMaskTime, _inferenceMs, _maskFps, _focusStrength;
         string _error, _hint;
 
+        bool Recognising => _mode == AppMode.Scan && !_extracting;
+
         static readonly int P0 = Shader.PropertyToID("_P0"), P1 = Shader.PropertyToID("_P1"), P2 = Shader.PropertyToID("_P2"),
             FocusTex = Shader.PropertyToID("_Focus"), FocusFrame = Shader.PropertyToID("_FocusFrame"),
-            FocusInfo = Shader.PropertyToID("_FocusInfo"), View = Shader.PropertyToID("_View"),
+            FocusInfo = Shader.PropertyToID("_FocusInfo"), View = Shader.PropertyToID("_View"), ToCapture = Shader.PropertyToID("_ToCapture"),
             UvX = Shader.PropertyToID("_UvX"), UvY = Shader.PropertyToID("_UvY"), ToGamma = Shader.PropertyToID("_ToGamma");
 
         IEnumerator Start()
@@ -63,9 +74,28 @@ namespace GarageAR
             Screen.sleepTimeout = SleepTimeout.NeverSleep;
             _overlay = new Material(overlayShader);
             _upright = new Material(uprightShader);
-            BuildUi();
+            _frame = new Material(Resources.Load<Shader>("GarageAR/CameraFrame"));
             _worker = new Worker(ModelLoader.Load(model),
                 SystemInfo.supportsComputeShaders ? BackendType.GPUCompute : BackendType.CPU);
+
+            _camera = Camera.main;
+            _camera.cullingMask = ~0; // the scene used to be all 2D and drew nothing
+            _camera.nearClipPlane = 0.05f;
+            _camera.farClipPlane = 100f;
+            bool ar = false;
+#if UNITY_IOS && !UNITY_EDITOR
+            if (testImage == null)
+            {
+                yield return ARSession.CheckAvailability();
+                ar = ARSession.state >= ARSessionState.Ready;
+            }
+#endif
+            if (ar) _rig = ArRig.Create(_camera);
+            _hud = PartHud.Create(transform, _overlay, _frame, ar ? null : _camera);
+            _hud.Tapped += OnTap;
+            _hud.ModeChosen += SetMode;
+            _hud.PartChosen += Choose;
+            if (ar) yield break;
 
             if (testImage != null) yield break;
             yield return AskPermission();
@@ -162,16 +192,114 @@ namespace GarageAR
 
         void Update()
         {
-            HandleTap();
+            if (_hud == null) return;
+            if (Recognising) Recognise();
+            Draw();
+        }
+
+        void Recognise()
+        {
+            if (_rig != null)
+            {
+                if (!_rig.HasFrame || _busy) return;
+                bool wide = Screen.width > Screen.height;
+                int side = Mathf.RoundToInt(ArFrame * (wide ? (float)Screen.height / Screen.width : (float)Screen.width / Screen.height));
+                Resize(wide ? ArFrame : side, wide ? side : ArFrame);
+                _rig.CopyFrame(_live, _upright);
+                Detect();
+                return;
+            }
             Texture source = testImage != null ? testImage : _cam;
             // WebCamTexture reports a tiny placeholder size until the first real frame.
             bool haveFrame = testImage != null || (_cam != null && _cam.width > 32 && _cam.didUpdateThisFrame);
-            if (haveFrame)
+            if (!haveFrame) return;
+            Straighten(source);
+            if (!_busy) Detect();
+        }
+
+        void SetMode(AppMode mode)
+        {
+            if (mode == _mode || _extracting) return;
+            _mode = mode;
+            _selected = null;
+            _hud.SetMode(mode);
+            _hud.Select(null);
+            ShowMeshes();
+        }
+
+        void Choose(PartMesh part)
+        {
+            _selected = _selected == part ? null : part;
+            _hud.Select(_selected);
+            ShowMeshes();
+        }
+
+        // Meshes stay faintly visible while scanning, so it is clear what has already been captured.
+        void ShowMeshes()
+        {
+            foreach (var m in _meshes)
             {
-                Straighten(source);
-                if (!_busy) Detect();
+                m.Selected = m == _selected;
+                m.TargetStrength = _mode == AppMode.Scan ? 0.35f : _selected == null || m == _selected ? 1f : 0.3f;
             }
-            Draw();
+        }
+
+        /// <param name="screen">0..1, bottom-left origin.</param>
+        void OnTap(Vector2 screen)
+        {
+            if (!Recognising || !_hasMask) return;
+            Rect crop = _hud.Overlay.uvRect;
+            var frame = new Vector2(crop.x + screen.x * crop.width, crop.y + screen.y * crop.height);
+            if (!CameraView.Map(_overlay.GetMatrix(ToCapture), frame, out var at) || !_parts.HitsFocus(at.x, 1f - at.y))
+            {
+                _hud.Say(_parts.FocusClass == 0 ? "Inquadra un pezzo con il mirino" : "Tocca il pezzo evidenziato");
+                return;
+            }
+            // Without tracking there is no world to put the vertices in.
+            if (_rig != null && !ArRig.Tracking) { _hud.Say(ArRig.Hint()); return; }
+            StartCoroutine(Extract());
+        }
+
+        IEnumerator Extract()
+        {
+            _extracting = true;
+            float started = Time.unscaledTime;
+            try
+            {
+                yield return null; // one frame to show the locked state before the work
+                PartMesh part = null;
+                try { part = _extractor.Extract(_parts, _readyView, _rig, new Rect(0f, 0f, 1f, 1f), transform); }
+                catch (Exception e) { Debug.LogException(e); }
+
+                if (part == null) _hud.Say("Contorno non chiaro, riprova più da vicino");
+                else
+                {
+                    Keep(part);
+                    if (_rig != null) _rig.Anchor(part);
+                    _hud.Say(part.Name + (part.Depth == DepthSource.Plane ? ": mesh creata"
+                        : part.Depth == DepthSource.Distance ? ": mesh creata, inclinazione stimata"
+                        : ": mesh creata, distanza stimata"), 3f);
+                }
+                while (Time.unscaledTime - started < MinLock) yield return null;
+            }
+            finally { _extracting = false; }
+        }
+
+        // A second capture of the same part, in the same place, replaces the first.
+        void Keep(PartMesh part)
+        {
+            for (int i = _meshes.Count - 1; i >= 0; i--)
+            {
+                var old = _meshes[i];
+                float reach = 0.5f * Mathf.Max(old.LocalBounds.size.magnitude, part.LocalBounds.size.magnitude);
+                if (old.PartClass != part.PartClass ||
+                    Vector3.Distance(old.transform.position, part.transform.position) > reach) continue;
+                _meshes.RemoveAt(i);
+                ArRig.Remove(old);
+            }
+            _meshes.Add(part);
+            _hud.ShowParts(_meshes, null);
+            ShowMeshes();
         }
 
         void Straighten(Texture source)
@@ -180,8 +308,7 @@ namespace GarageAR
             bool flip = testImage == null && _cam.videoVerticallyMirrored;
             bool swap = angle == 90 || angle == 270;
             int w = swap ? source.height : source.width, h = swap ? source.width : source.height;
-            // Buffers are replaced only between two inferences, because one of them is in use during it.
-            if (_live == null || ((_live.width != w || _live.height != h) && !_busy)) Allocate(w, h);
+            Resize(w, h);
 
             // Screen = Rotate(-angle) * Flip * camera, so camera = Flip * Rotate(angle) * screen.
             float c = Mathf.Round(Mathf.Cos(angle * Mathf.Deg2Rad)), s = Mathf.Round(Mathf.Sin(angle * Mathf.Deg2Rad));
@@ -190,14 +317,21 @@ namespace GarageAR
             _upright.SetVector(UvY, new Vector4(sign * s, sign * c, 0.5f - 0.5f * sign * (s + c), 0f));
             bool linear = QualitySettings.activeColorSpace == ColorSpace.Linear && GraphicsFormatUtility.IsSRGBFormat(source.graphicsFormat);
             _upright.SetFloat(ToGamma, linear ? 1f : 0f);
-            Graphics.Blit(source, _live, _upright);
+            Graphics.Blit(source, _live, _upright, 0);
+        }
+
+        // Buffers are replaced only between two inferences, because one of them is in use during it.
+        void Resize(int w, int h)
+        {
+            if (_live == null || ((_live.width != w || _live.height != h) && !_busy)) Allocate(w, h);
         }
 
         void Allocate(int w, int h)
         {
             ReleaseBuffers();
             _live = NewFrame(w, h); _pending = NewFrame(w, h); _ready = NewFrame(w, h);
-            int iw = w >= h ? LongSide : ShortSide, ih = w >= h ? ShortSide : LongSide;
+            int shortSide = Mathf.Max(4, Mathf.RoundToInt((float)LongSide * Mathf.Min(w, h) / Mathf.Max(w, h) / Multiple)) * Multiple;
+            int iw = w >= h ? LongSide : shortSide, ih = w >= h ? shortSide : LongSide;
             _input = new RenderTexture(iw, ih, 0, RenderTextureFormat.ARGB32, RenderTextureReadWrite.Linear);
             _tensor = new Tensor<float>(new TensorShape(1, 3, ih, iw));
             _parts = new PartAnalyzer(iw / 4, ih / 4);
@@ -233,6 +367,7 @@ namespace GarageAR
             try
             {
                 (_live, _pending) = (_pending, _live);
+                _pendingView = CameraView.Of(_camera, _rig != null ? new Rect(0f, 0f, 1f, 1f) : Crop(_pending));
                 float started = Time.realtimeSinceStartup;
                 Graphics.Blit(_pending, _input);
                 TextureConverter.ToTensor(_input, _tensor, new TextureTransform().SetCoordOrigin(CoordOrigin.TopLeft));
@@ -240,7 +375,8 @@ namespace GarageAR
                 var output = (Tensor<float>)_worker.PeekOutput();
                 using (var cpu = await output.ReadbackAndCloneAsync())
                 {
-                    if (_stopped) return;
+                    // Red light: the frame in flight is dropped, the mask the user tapped stays as it is.
+                    if (_stopped || !Recognising) return;
                     float now = Time.realtimeSinceStartup, dt = Mathf.Clamp(now - _lastMaskTime, 0.005f, 0.25f);
                     _lastMaskTime = now;
                     _inferenceMs = Mathf.Lerp(_inferenceMs, (now - started) * 1000f, 0.1f);
@@ -250,6 +386,7 @@ namespace GarageAR
                 for (int i = 0; i < 3; i++) { _prob[i].SetPixelData(_parts.Probabilities[i], 0); _prob[i].Apply(false); }
                 _focus.SetPixelData(_parts.FocusMask, 0); _focus.Apply(false);
                 (_ready, _pending) = (_pending, _ready);
+                _readyView = _pendingView;
                 _hasMask = true;
             }
             catch (Exception e)
@@ -267,13 +404,24 @@ namespace GarageAR
 
         void Draw()
         {
-            string speed = showStats && _hasMask ? $"{_maskFps:0} fps   {_inferenceMs:0} ms" : null;
-            _stats.text = _error ?? (_hint != null && speed != null ? _hint + "\n" + speed : _hint ?? speed ?? "");
+            string speed = showStats && _hasMask && _mode == AppMode.Scan ? $"{_maskFps:0} fps   {_inferenceMs:0} ms" : null;
+            string hint = _rig != null ? ArRig.Hint() : _hint;
+            _hud.Status(_error ?? (hint != null && speed != null ? hint + "\n" + speed : hint ?? speed));
             if (_live == null) return;
-            var frame = syncOverlayToFrame && _hasMask ? _ready : _live;
-            _screen.texture = frame;
-            _screen.enabled = true;
-            _screen.uvRect = CoverRect((float)frame.width / frame.height, _canvas.rect.width / _canvas.rect.height);
+
+            var frame = _hasMask && (syncOverlayToFrame || !Recognising) ? _ready : _live;
+            Rect crop = Crop(frame);
+            if (_hud.Camera != null)
+            {
+                _hud.Camera.texture = frame;
+                _hud.Camera.enabled = true;
+                _hud.Camera.uvRect = crop;
+            }
+            _hud.Overlay.enabled = _hasMask;
+            _hud.Overlay.uvRect = crop;
+            // In AR the video is live and the mask a few frames old: turn it with the phone.
+            var toCapture = _rig != null && _hasMask ? _readyView.FromScreenOf(CameraView.Of(_camera, crop)) : Matrix4x4.identity;
+            _overlay.SetMatrix(ToCapture, toCapture);
 
             bool focused = _hasMask && _parts.FocusClass != 0;
             _focusStrength = Mathf.MoveTowards(_focusStrength, focused ? 1f : 0f, Time.deltaTime * 5f);
@@ -283,125 +431,29 @@ namespace GarageAR
                 _overlay.SetVector(FocusFrame, new Vector4(_parts.CenterX, 1f - _parts.CenterY, _parts.AxisX, -_parts.AxisY));
                 _overlay.SetVector(FocusInfo, new Vector4(_parts.FocusClass, _parts.FocusAge, _parts.Extent, _focusStrength));
             }
-            DrawTag(focused);
+
+            Vector2 anchor = default, top = default;
+            bool visible = focused && ToCanvas(_parts.CenterX, _parts.CenterY, toCapture, crop, out anchor)
+                                   && ToCanvas(_parts.CenterX, _parts.Top, toCapture, crop, out top);
+            _hud.Tag(_extracting ? "Estraggo la mesh..." : focused ? PartAnalyzer.Names[_parts.FocusClass] : "", visible, _extracting, anchor, top.y);
         }
 
-        void DrawTag(bool focused)
+        // Mask coordinates (0..1, top-left origin) to canvas coordinates centred on the screen.
+        bool ToCanvas(float x, float y, in Matrix4x4 toCapture, Rect crop, out Vector2 at)
         {
-            _tagGroup.alpha = Mathf.MoveTowards(_tagGroup.alpha, focused ? 1f : 0f, Time.deltaTime * 6f);
-            bool pinned = focused && _parts.Pinned;
-            _reticle.color = pinned ? new Color(0.1f, 0.82f, 1f, 1f) : new Color(1f, 1f, 1f, 0.9f);
-            if (!focused) return;
-            _tagText.text = PartAnalyzer.Names[_parts.FocusClass];
-            Vector2 size = _canvas.rect.size;
-            Vector2 anchor = ToCanvas(_parts.CenterX, _parts.CenterY);
-            float y = ToCanvas(_parts.CenterX, _parts.Top).y + 70f;
-            float halfW = _tagText.preferredWidth * 0.5f + 28f;
-            _tag.sizeDelta = new Vector2(halfW * 2f, 64f);
-            var at = new Vector2(Mathf.Clamp(anchor.x, halfW + 24f - size.x * 0.5f, size.x * 0.5f - halfW - 24f),
-                                 Mathf.Clamp(y, -size.y * 0.5f + 120f, size.y * 0.5f - 160f));
-            _tag.anchoredPosition = at;
-            float gap = at.y - 32f - anchor.y;
-            _leader.gameObject.SetActive(gap > 8f);
-            _leader.anchoredPosition = new Vector2(Mathf.Clamp(anchor.x, at.x - halfW + 12f, at.x + halfW - 12f), anchor.y + gap * 0.5f);
-            _leader.sizeDelta = new Vector2(3f, Mathf.Max(0f, gap));
+            bool ok = CameraView.Map(toCapture.inverse, new Vector2(x, 1f - y), out var p);
+            at = new Vector2(((p.x - crop.x) / crop.width - 0.5f) * _hud.Canvas.rect.width,
+                             ((p.y - crop.y) / crop.height - 0.5f) * _hud.Canvas.rect.height);
+            return ok;
         }
 
-        void HandleTap()
-        {
-            var pointer = Pointer.current;
-            if (pointer == null || !pointer.press.wasPressedThisFrame || !_hasMask) return;
-            if (_parts.Pinned) _parts.Unpin(); else _parts.Pin();
-        }
-
-        // Frame coordinates (0..1, top-left origin) to canvas coordinates centred on the screen.
-        Vector2 ToCanvas(float x, float y)
-        {
-            Rect uv = _screen.uvRect;
-            return new Vector2(((x - uv.x) / uv.width - 0.5f) * _canvas.rect.width,
-                               ((1f - y - uv.y) / uv.height - 0.5f) * _canvas.rect.height);
-        }
+        Rect Crop(Texture frame) => _rig != null ? new Rect(0f, 0f, 1f, 1f)
+            : CoverRect((float)frame.width / frame.height, (float)Screen.width / Screen.height);
 
         static Rect CoverRect(float frame, float screen)
         {
             if (frame > screen) { float w = screen / frame; return new Rect((1f - w) * 0.5f, 0f, w, 1f); }
             float h = frame / screen; return new Rect(0f, (1f - h) * 0.5f, 1f, h);
-        }
-
-        void BuildUi()
-        {
-            var go = new GameObject("Canvas", typeof(Canvas), typeof(CanvasScaler));
-            go.transform.SetParent(transform, false);
-            go.GetComponent<Canvas>().renderMode = RenderMode.ScreenSpaceOverlay;
-            var scaler = go.GetComponent<CanvasScaler>();
-            scaler.uiScaleMode = CanvasScaler.ScaleMode.ScaleWithScreenSize;
-            scaler.referenceResolution = new Vector2(1080f, 1080f);
-            scaler.screenMatchMode = CanvasScaler.ScreenMatchMode.Expand;
-            _canvas = (RectTransform)go.transform;
-
-            _screen = Add<RawImage>("Camera", _canvas);
-            Stretch(_screen.rectTransform);
-            _screen.material = _overlay;
-            _screen.enabled = false;
-
-            _reticle = Add<Image>("Reticle", _canvas);
-            _reticle.sprite = Ring(64, 5f);
-            _reticle.rectTransform.sizeDelta = new Vector2(44f, 44f);
-
-            var tag = Add<Image>("Tag", _canvas);
-            tag.color = new Color(0.02f, 0.05f, 0.07f, 0.82f);
-            _tag = tag.rectTransform;
-            _tagGroup = tag.gameObject.AddComponent<CanvasGroup>();
-            _tagGroup.alpha = 0f;
-            var leader = Add<Image>("Leader", _canvas);
-            leader.color = new Color(0.8f, 1f, 1f, 0.9f);
-            _leader = leader.rectTransform;
-            leader.gameObject.SetActive(false);
-
-            _tagText = AddText("Name", _tag, 34, TextAnchor.MiddleCenter);
-            Stretch(_tagText.rectTransform);
-            _stats = AddText("Stats", _canvas, 24, TextAnchor.LowerCenter);
-            Stretch(_stats.rectTransform);
-            _stats.rectTransform.offsetMin = new Vector2(0f, 48f);
-            _stats.color = new Color(1f, 1f, 1f, 0.75f);
-        }
-
-        static T Add<T>(string name, RectTransform parent) where T : Graphic
-        {
-            var g = new GameObject(name, typeof(RectTransform)).AddComponent<T>();
-            g.transform.SetParent(parent, false);
-            g.raycastTarget = false;
-            return g;
-        }
-
-        static Text AddText(string name, RectTransform parent, int size, TextAnchor align)
-        {
-            var t = Add<Text>(name, parent);
-            t.font = Resources.GetBuiltinResource<Font>("LegacyRuntime.ttf");
-            t.fontSize = size; t.alignment = align; t.color = Color.white;
-            t.horizontalOverflow = HorizontalWrapMode.Overflow;
-            return t;
-        }
-
-        static void Stretch(RectTransform r)
-        {
-            r.anchorMin = Vector2.zero; r.anchorMax = Vector2.one;
-            r.offsetMin = r.offsetMax = Vector2.zero;
-        }
-
-        static Sprite Ring(int size, float width)
-        {
-            var t = new Texture2D(size, size, TextureFormat.RGBA32, false);
-            var px = new Color32[size * size];
-            float c = (size - 1) * 0.5f, r = c - width * 0.5f - 1f;
-            for (int i = 0; i < px.Length; i++)
-            {
-                float d = Mathf.Sqrt((i % size - c) * (i % size - c) + (i / size - c) * (i / size - c));
-                float a = Mathf.Max(Mathf.Clamp01(width * 0.5f + 0.5f - Mathf.Abs(d - r)), Mathf.Clamp01(3.5f - d));
-                px[i] = new Color32(255, 255, 255, (byte)(a * 255f));
-            }
-            t.SetPixels32(px); t.Apply();
-            return Sprite.Create(t, new Rect(0, 0, size, size), new Vector2(0.5f, 0.5f));
         }
 
         void OnApplicationPause(bool paused)
@@ -423,6 +475,7 @@ namespace GarageAR
             _worker?.Dispose(); _worker = null;
             if (_overlay != null) Destroy(_overlay);
             if (_upright != null) Destroy(_upright);
+            if (_frame != null) Destroy(_frame);
         }
 
         void ReleaseBuffers()

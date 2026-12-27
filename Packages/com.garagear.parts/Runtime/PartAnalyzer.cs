@@ -33,7 +33,6 @@ namespace GarageAR
         public int FocusClass { get; private set; }
         public float FocusAge { get; private set; }
         public float FocusConfidence { get; private set; }
-        public bool Pinned { get; private set; }
         // Local frame of the focused part: centre, unit axis (aspect-corrected space) and half length.
         public float CenterX { get; private set; }
         public float CenterY { get; private set; }
@@ -46,7 +45,7 @@ namespace GarageAR
         readonly float[] _smooth;
         readonly byte[] _label;
         readonly int[] _component, _stack;
-        readonly bool[] _focusCells;
+        readonly bool[] _focusCells, _focusExact; // dilated and exact footprint of the focused component
         bool _started;
         int _pendingClass, _pendingFrames, _lostFrames;
 
@@ -61,11 +60,35 @@ namespace GarageAR
             _component = new int[n];
             _stack = new int[n];
             _focusCells = new bool[n];
+            _focusExact = new bool[n];
         }
 
-        /// <summary>Keeps the current part focused wherever the camera points.</summary>
-        public void Pin() => Pinned = FocusClass != 0;
-        public void Unpin() => Pinned = false;
+        /// <summary>True when the point (0..1, top-left origin) is on the highlighted part.</summary>
+        public bool HitsFocus(float x, float y)
+        {
+            if (FocusClass == 0 || !(x >= 0f && y >= 0f && x < 1f && y < 1f)) return false;
+            return _focusCells[(int)(y * Height) * Width + (int)(x * Width)];
+        }
+
+        /// <summary>
+        /// Signed field of the highlighted component, row 0 = top: positive inside, zero where the part
+        /// and its strongest rival are equally likely. Its zero level is the outline, finer than the grid.
+        /// </summary>
+        public float[] FocusField()
+        {
+            int n = Width * Height;
+            var field = new float[n];
+            for (int i = 0; i < n; i++)
+            {
+                float own = _smooth[FocusClass * n + i], rival = 0f;
+                for (int c = 0; c < ClassCount; c++)
+                    if (c != FocusClass) rival = Math.Max(rival, _smooth[c * n + i]);
+                field[i] = own - rival;
+                // Cells of another blob of the same class must not join this outline.
+                if (!_focusExact[i]) field[i] = Math.Min(field[i], -0.02f);
+            }
+            return field;
+        }
 
         /// <param name="probs">1 x 13 x H x W, softmax, first row = top.</param>
         /// <param name="aspect">Width / height of the camera frame.</param>
@@ -132,29 +155,25 @@ namespace GarageAR
         void UpdateFocus(float aimX, float aimY, float aspect, float dt)
         {
             int id = 0;
-            if (Pinned) id = FollowFocused();
-            else
+            int aimed = ComponentAt(aimX, aimY);
+            if (aimed != 0 && IsFocused(aimed)) { id = aimed; _pendingFrames = 0; }
+            else if (aimed != 0)
             {
-                int aimed = ComponentAt(aimX, aimY);
-                if (aimed != 0 && IsFocused(aimed)) { id = aimed; _pendingFrames = 0; }
-                else if (aimed != 0)
+                int cls = ClassOf(aimed);
+                _pendingFrames = cls == _pendingClass ? _pendingFrames + 1 : 1;
+                _pendingClass = cls;
+                if (_pendingFrames >= FramesToSwitch || FocusClass == 0)
                 {
-                    int cls = ClassOf(aimed);
-                    _pendingFrames = cls == _pendingClass ? _pendingFrames + 1 : 1;
-                    _pendingClass = cls;
-                    if (_pendingFrames >= FramesToSwitch || FocusClass == 0)
-                    {
-                        FocusClass = cls; FocusAge = 0f; _pendingFrames = 0;
-                        Array.Clear(FocusMask, 0, FocusMask.Length);
-                        Measure(aimed, aspect, 1f);
-                        Paint(aimed);
-                        _lostFrames = 0;
-                        return;
-                    }
-                    id = FollowFocused();
+                    FocusClass = cls; FocusAge = 0f; _pendingFrames = 0;
+                    Array.Clear(FocusMask, 0, FocusMask.Length);
+                    Measure(aimed, aspect, 1f);
+                    Paint(aimed);
+                    _lostFrames = 0;
+                    return;
                 }
-                else _pendingFrames = 0;
+                id = FollowFocused();
             }
+            else _pendingFrames = 0;
 
             if (FocusClass == 0) return;
             FocusAge += dt;
@@ -166,9 +185,10 @@ namespace GarageAR
             }
             else if (++_lostFrames > FramesToLose)
             {
-                FocusClass = 0; FocusConfidence = 0f; Pinned = false;
+                FocusClass = 0; FocusConfidence = 0f;
                 Array.Clear(FocusMask, 0, FocusMask.Length);
                 Array.Clear(_focusCells, 0, _focusCells.Length);
+                Array.Clear(_focusExact, 0, _focusExact.Length);
             }
         }
 
@@ -250,7 +270,8 @@ namespace GarageAR
             Array.Clear(_focusCells, 0, _focusCells.Length);
             for (int i = 0; i < _component.Length; i++)
             {
-                if (_component[i] != id) continue;
+                _focusExact[i] = _component[i] == id;
+                if (!_focusExact[i]) continue;
                 int x = i % Width, y = i / Width;
                 for (int dy = -2; dy <= 2; dy++)
                     for (int dx = -2; dx <= 2; dx++)

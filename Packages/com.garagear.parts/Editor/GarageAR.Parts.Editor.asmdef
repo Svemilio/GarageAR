@@ -1,5 +1,7 @@
 {
   "name": "GarageAR.Parts.Editor",
-  "references": ["GarageAR.Parts", "Unity.InferenceEngine"],
+  "references": ["GarageAR.Parts", "Unity.InferenceEngine",
+    "Unity.XR.ARFoundation", "Unity.XR.Management", "Unity.XR.Management.Editor",
+    "Unity.RenderPipelines.Universal.Runtime", "Unity.RenderPipelines.Core.Runtime"],
   "includePlatforms": ["Editor"]
 }

@@ -1,4 +1,5 @@
 // Velo a mesh sulle parti dell'auto. Lavora in spazio gamma.
+// Restituisce il colore da sommare (rgb) e quanto resta dell'immagine sotto (a).
 // uv: origine in basso a sinistra. Il centro e l'asse del pezzo arrivano nello stesso spazio.
 
 uniform sampler2D _P0;      // classi 1-4
@@ -28,7 +29,12 @@ float GarageHash(float2 p)
     return frac(sin(dot(p, float2(127.1, 311.7))) * 43758.5453);
 }
 
-float3 GaragePartEffect(float2 uv, float3 cam)
+void GarageMix(inout float4 o, float3 c, float k)
+{
+    o = float4(lerp(o.rgb, c, k), o.a * (1.0 - k));
+}
+
+float4 GaragePartEffect(float2 uv)
 {
     float4 a = tex2D(_P0, uv);
     float4 b = tex2D(_P1, uv);
@@ -53,8 +59,8 @@ float3 GaragePartEffect(float2 uv, float3 cam)
     // Pezzi riconosciuti ma non puntati: solo un contorno chiaro.
     float3 ice = float3(0.80, 0.95, 1.0);
     float idle = (1.0 - focus) * _View.z;
-    float3 col = cam * (1.0 - 0.28 * focusOn * (1.0 - focus));
-    col = lerp(col, ice, idle * (0.07 * inside + 0.55 * rim));
+    float4 col = float4(0.0, 0.0, 0.0, 1.0 - 0.28 * focusOn * (1.0 - focus));
+    GarageMix(col, ice, idle * (0.07 * inside + 0.55 * rim));
 
     // Pezzo puntato: mesh triangolare ancorata al suo asse.
     float2 d = (uv - _FocusFrame.xy) * float2(_View.x, 1.0);
@@ -82,10 +88,10 @@ float3 GaragePartEffect(float2 uv, float3 cam)
     float3 cyan = float3(0.10, 0.82, 1.0);
     float3 hot = float3(0.80, 1.0, 1.0);
     float k = focus * shown;
-    col = lerp(col, cyan, k * inside * (0.20 + 0.16 * facet + 0.07 * pulse));
-    col += cyan * k * inside * wire * 0.62;
-    col += hot * k * inside * node * 0.55;
-    col = lerp(col, hot, focus * rim * (0.35 + 0.60 * shown));
-    col += hot * focus * inside * front * 0.75;
+    GarageMix(col, cyan, k * inside * (0.20 + 0.16 * facet + 0.07 * pulse));
+    col.rgb += cyan * k * inside * wire * 0.62;
+    col.rgb += hot * k * inside * node * 0.55;
+    GarageMix(col, hot, focus * rim * (0.35 + 0.60 * shown));
+    col.rgb += hot * focus * inside * front * 0.75;
     return saturate(col);
 }

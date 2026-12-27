@@ -12,8 +12,8 @@ Shader "GarageAR/PartOverlay"
     }
     SubShader
     {
-        Tags { "Queue"="Transparent" "RenderType"="Opaque" "PreviewType"="Plane" }
-        Cull Off ZWrite Off ZTest Always Blend Off
+        Tags { "Queue"="Transparent" "RenderType"="Transparent" "PreviewType"="Plane" }
+        Cull Off ZWrite Off ZTest Always Blend One SrcAlpha
         Pass
         {
             HLSLPROGRAM
@@ -23,7 +23,8 @@ Shader "GarageAR/PartOverlay"
             #include "UnityCG.cginc"
             #include "PartEffect.hlsl"
 
-            sampler2D _MainTex; // fotogramma dritto, valori gamma
+            // Dallo schermo di adesso al fotogramma su cui e' stata calcolata la maschera.
+            float4x4 _ToCapture;
 
             struct v2f { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
 
@@ -37,11 +38,14 @@ Shader "GarageAR/PartOverlay"
 
             float4 frag(v2f i) : SV_Target
             {
-                float3 col = GaragePartEffect(i.uv, tex2D(_MainTex, i.uv).rgb);
+                float3 h = mul((float3x3)_ToCapture, float3(i.uv, 1.0));
+                float2 uv = h.xy / max(h.z, 0.0001);
+                float seen = step(0.0001, h.z) * step(0.0, min(uv.x, uv.y)) * step(max(uv.x, uv.y), 1.0);
+                float4 col = GaragePartEffect(uv);
                 #ifndef UNITY_COLORSPACE_GAMMA
-                col = GammaToLinearSpace(col);
+                col = float4(GammaToLinearSpace(col.rgb), GammaToLinearSpaceExact(col.a));
                 #endif
-                return float4(col, 1.0);
+                return lerp(float4(0.0, 0.0, 0.0, 1.0), col, seen);
             }
             ENDHLSL
         }

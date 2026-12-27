@@ -3,14 +3,19 @@ using System.IO;
 using Unity.InferenceEngine;
 using UnityEditor;
 using UnityEditor.SceneManagement;
+using UnityEditor.XR.Management;
+using UnityEditor.XR.Management.Metadata;
 using UnityEngine;
+using UnityEngine.Rendering.Universal;
+using UnityEngine.XR.ARFoundation;
+using UnityEngine.XR.Management;
 
 namespace GarageAR.EditorTools
 {
     public static class PartSetup
     {
         const string Root = "Packages/com.garagear.parts/";
-        const string ScenePath = "Assets/GarageAR/PartiAuto.unity";
+        const string ScenePath = "Assets/Scenes/PartiAuto.unity";
 
         [MenuItem("Garage AR/Prepara scena e impostazioni")]
         public static void Prepare()
@@ -31,7 +36,6 @@ namespace GarageAR.EditorTools
             var c = cam.GetComponent<Camera>();
             c.clearFlags = CameraClearFlags.SolidColor;
             c.backgroundColor = Color.black;
-            c.cullingMask = 0; // everything is drawn by the overlay canvas
 
             var parts = new GameObject("Part Highlighter").AddComponent<PartHighlighter>();
             parts.model = model;
@@ -47,8 +51,52 @@ namespace GarageAR.EditorTools
             EditorBuildSettings.scenes = scenes.ToArray();
 
             PlayerSettings.iOS.cameraUsageDescription = "Garage AR usa la fotocamera per riconoscere le parti dell'auto.";
-            AssetDatabase.SaveAssets();
+            ConfigureAr();
             Debug.Log("Garage AR: scena pronta. Premi Play, oppure passa a iOS e fai Build And Run.");
+        }
+
+        /// <summary>
+        /// Everything ARKit needs that is not code: the XR loader for iOS and the camera background
+        /// in the URP renderers. Leaves the scene alone and can be run again safely.
+        /// </summary>
+        [MenuItem("Garage AR/Configura AR per iOS")]
+        public static void ConfigureAr()
+        {
+            const string key = XRGeneralSettings.settingsKey, folder = "Assets/XR", path = folder + "/XRGeneralSettingsPerBuildTarget.asset";
+            if (!EditorBuildSettings.TryGetConfigObject(key, out XRGeneralSettingsPerBuildTarget all) || all == null)
+            {
+                Directory.CreateDirectory(folder);
+                all = AssetDatabase.LoadAssetAtPath<XRGeneralSettingsPerBuildTarget>(path);
+                if (all == null)
+                {
+                    all = ScriptableObject.CreateInstance<XRGeneralSettingsPerBuildTarget>();
+                    AssetDatabase.CreateAsset(all, path);
+                }
+                EditorBuildSettings.AddConfigObject(key, all, true);
+            }
+            if (!all.HasManagerSettingsForBuildTarget(BuildTargetGroup.iOS)) all.CreateDefaultManagerSettingsForBuildTarget(BuildTargetGroup.iOS);
+            var manager = all.ManagerSettingsForBuildTarget(BuildTargetGroup.iOS);
+            bool loader = manager.activeLoaders.Count > 0 ||
+                XRPackageMetadataStore.AssignLoader(manager, "UnityEngine.XR.ARKit.ARKitLoader", BuildTargetGroup.iOS);
+            EditorUtility.SetDirty(manager);
+            EditorUtility.SetDirty(all);
+
+            int renderers = 0;
+            foreach (string guid in AssetDatabase.FindAssets("t:UniversalRendererData", new[] { "Assets" }))
+            {
+                var data = AssetDatabase.LoadAssetAtPath<UniversalRendererData>(AssetDatabase.GUIDToAssetPath(guid));
+                renderers++;
+                if (data.TryGetRendererFeature<ARBackgroundRendererFeature>(out _)) continue;
+                var feature = ScriptableObject.CreateInstance<ARBackgroundRendererFeature>();
+                feature.name = "AR Background";
+                AssetDatabase.AddObjectToAsset(feature, data);
+                data.rendererFeatures.Add(feature);
+                data.SetDirty();
+                EditorUtility.SetDirty(data);
+            }
+            AssetDatabase.SaveAssets();
+            if (loader) Debug.Log($"Garage AR: ARKit attivo per iOS, sfondo AR in {renderers} renderer.");
+            else Debug.LogError("Garage AR: loader ARKit non assegnato, controlla XR Plug-in Management.");
         }
     }
 }

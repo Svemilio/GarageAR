@@ -25,5 +25,25 @@ Shader "Hidden/GarageAR/CameraUpright"
             }
             ENDHLSL
         }
+        // Fotogramma ARKit (YCbCr) nello stesso taglio e orientamento dello schermo, in valori gamma.
+        Pass
+        {
+            HLSLPROGRAM
+            #pragma vertex vert_img
+            #pragma fragment frag
+            #include "UnityCG.cginc"
+
+            sampler2D _LumaTex, _ChromaTex;
+            float4x4 _Display;
+
+            float4 frag(v2f_img i) : SV_Target
+            {
+                float2 uv = mul(float4(i.uv, 1.0, 1.0), _Display).xy;
+                float y = tex2D(_LumaTex, uv).r;
+                float2 c = tex2D(_ChromaTex, uv).rg - 0.5;
+                return float4(saturate(y + float3(1.402 * c.y, -0.3441 * c.x - 0.7141 * c.y, 1.772 * c.x)), 1.0);
+            }
+            ENDHLSL
+        }
     }
 }

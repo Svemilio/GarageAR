@@ -1,5 +1,6 @@
 {
   "name": "GarageAR.Parts",
-  "references": ["Unity.InferenceEngine", "Unity.InputSystem", "UnityEngine.UI"],
+  "references": ["Unity.InferenceEngine", "Unity.InputSystem", "UnityEngine.UI",
+    "Unity.XR.ARFoundation", "Unity.XR.ARSubsystems", "Unity.XR.CoreUtils"],
   "autoReferenced": true
 }
